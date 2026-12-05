@@ -721,14 +721,19 @@ def main():
     server_thread.start()
 
     if background:
-        if run_tray():
-            return
+        try:
+            if run_tray():
+                return
 
-        print(
-            "pystray/pillow not installed - running without a tray icon. "
-            "(pip install pystray pillow to get one; until then, stop the "
-            "server from Task Manager.)"
-        )
+            print(
+                "pystray/pillow not installed - running without a tray icon. "
+                "(pip install pystray pillow to get one; until then, stop the "
+                "server from Task Manager.)"
+            )
+        except Exception as e:
+            # A broken tray icon must never take the server down with it -
+            # that would look like "nothing works" with no window to see why.
+            print("Tray icon failed to start:", repr(e), "- serving without it.")
     else:
         print("Console mode - press Ctrl+C to stop.")
 

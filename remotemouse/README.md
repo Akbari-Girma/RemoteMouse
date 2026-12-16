@@ -1,180 +1,144 @@
-RemoteMouse 🖱️
+# RemoteMouse
 
-Turn your Android phone into a wireless mouse and keyboard for your Windows PC.
+Use an Android phone as a wireless touchpad and keyboard for a Windows PC.
 
-RemoteMouse is a personal Android-to-PC remote control project built with Kotlin, Jetpack Compose, and Python. It uses a local network connection to let your phone control your computer through a touchpad, mouse buttons, and an on-screen keyboard.
+A small Python server runs on the PC and listens on the local network. The Android app finds it automatically, pairs with a shared secret, and sends mouse and keyboard input to it.
 
-The project focuses on automatic device discovery, reliable communication, and a lightweight user experience without relying on third-party subscription services.
+> **Status:** personal project, working on its author's home network. The server is Windows-only. See [Limitations](#limitations).
 
-✨ Features
+## Features
 
-Touchpad
+- **Touchpad:** one finger moves the cursor, a quick tap is a left click, two fingers scroll. Separate LEFT and RIGHT buttons.
+- **Keyboard panel** (the keyboard button), with three panels you switch between:
+  - **Type:** a text field that uses the phone's normal keyboard, so autocorrect and other languages work. Ctrl, Alt and Shift toggles sit above it for shortcuts.
+  - **Fn:** Esc, Tab, Win, arrow keys, F1-F12, and Alt (so Alt+F4 is two taps).
+  - **Mod:** Ctrl, Alt and Shift as "armed" toggles that release automatically after the next key.
+- **Automatic discovery** over the local network (mDNS / Zeroconf). No IP addresses to type.
+- **Pairing:** a shared secret proved with an HMAC challenge-response. The secret itself never crosses the network.
+- **Auto-reconnect:** recovers from PC sleep, Wi-Fi drops and server restarts. A heartbeat notices a dead connection within about 10 seconds.
+- **Background server:** starts at Windows login, has a tray icon, and logs to a file.
 
-- One-finger movement for controlling the PC cursor.
-- Two-finger gestures for vertical scrolling.
-- Tap-to-click functionality.
-- Separate left and right mouse buttons.
-- Movement events are accumulated and coalesced to reduce unnecessary network writes.
+## How it works
 
-Keyboard
+```mermaid
+flowchart LR
+  A["Android app (Kotlin, Jetpack Compose)"] -- "TCP, one text line per command" --> B["Python server on the PC"]
+  B -- "Windows input APIs" --> C["Mouse and keyboard of the PC"]
+  B -. "announces _remotemouse._tcp (mDNS)" .-> A
+```
 
-- Text input from the Android keyboard.
-- Special keys including Esc, Tab, Windows, arrow keys, and F1–F12.
-- Modifier keys: Ctrl, Alt, and Shift.
-- Modifier combinations such as Alt + F4.
-- Automatic modifier release to prevent stuck keys.
+The full design, wire protocol and the reasons behind each decision are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). How it got there, including the bugs and dead ends, is in [docs/DEVLOG.md](docs/DEVLOG.md).
 
-Connectivity
+## Requirements
 
-- Automatic PC discovery using mDNS / Android Network Service Discovery (NSD).
-- TCP communication over the local network.
-- Automatic reconnection when the connection drops.
-- Connection heartbeat using PING/PONG messages.
-- Challenge-response authentication using HMAC-SHA256.
-- Supports changing PC IP addresses through rediscovery.
+- A Windows PC and an Android phone on the **same Wi-Fi network**.
+- On the PC: Python 3 for Windows (from python.org) and `pip install zeroconf`. Optional, for the tray icon: `pip install pystray pillow`.
+- To build the app: Android Studio.
 
-🏗️ Architecture
+## Setup
 
-RemoteMouse uses a client-server architecture.
+### 1. Choose a secret
 
-          ANDROID PHONE
-        ┌─────────────────┐
-        │  Kotlin /       │
-        │  Jetpack Compose│
-        │                 │
-        │  Touchpad       │
-        │  Mouse Buttons  │
-        │  Keyboard       │
-        └────────┬────────┘
-                 │
-           mDNS Discovery
-                 │
-                 ▼
-        ┌─────────────────┐
-        │   Local Network │
-        │    TCP : 5000   │
-        └────────┬────────┘
-                 │
-                 ▼
-             WINDOWS PC
-        ┌─────────────────┐
-        │   Python Server │
-        │                 │
-        │  Authentication│
-        │  Command Parser │
-        │  Input Control  │
-        └─────────────────┘
+The same string must be in both places (case-sensitive):
 
-Communication protocol
+| Where | Name |
+|---|---|
+| `Server/server.py` | `SHARED_SECRET` |
+| `app/src/main/java/com/example/remotemouse/MainActivity.kt` | `pairingSecret` |
 
-The Android client sends newline-delimited commands over TCP.
+Both ship with the placeholder `change-this-to-your-own-secret`. Change it. If you publish your fork, do not commit your real secret.
 
-Command| Purpose
-"MOVE dx dy"| Move the mouse cursor
-"SCROLL amount"| Scroll vertically
-"LEFT_CLICK"| Left mouse click
-"RIGHT_CLICK"| Right mouse click
-"TYPE text"| Type text
-"BACKSPACE count"| Delete characters
-"KEY key"| Press a special key
-"KEYDOWN key"| Hold a modifier
-"KEYUP key"| Release a modifier
-"ENTER"| Press Enter
-"PING"| Check connection health
+### 2. PC (server)
 
-The server responds to heartbeat requests with "PONG".
+Try it in a console first:
 
-🔐 Authentication
+```
+python Server/server.py
+```
 
-The connection uses a challenge-response authentication mechanism.
+You should see `RemoteMouse announced at <your PC's IP>:5000`. Press Ctrl+C to stop.
 
-1. The PC server generates a random challenge.
-2. The Android client signs the challenge using HMAC-SHA256.
-3. The server verifies the response.
-4. The connection is accepted only when authentication succeeds.
+To start it automatically at every login, hidden, with a tray icon, run this with the same Python you used above:
 
-The shared secret is never transmitted directly over the network.
+```
+python Server/install_autostart.py
+```
 
-Important: Change the placeholder secret in both the Android application and Python server before using the project. Both values must match.
+Remove it again with `python Server/install_autostart.py --uninstall`. The log file is at `%LOCALAPPDATA%\RemoteMouse\server.log`.
 
-This authentication mechanism does not encrypt the TCP connection. Use RemoteMouse on a trusted local network.
+If the phone cannot connect once the server runs in the background, allow `pythonw.exe` through Windows Firewall on Private networks. It is a different program from `python.exe`.
 
-🛠️ Technologies
-
-Android
-
-- Kotlin
-- Jetpack Compose
-- Android Network Service Discovery (NSD)
-- Kotlin Coroutines
-- Java TCP Sockets
-- HMAC-SHA256
-
-PC Server
-
-- Python
-- TCP Sockets
-- Windows input control
-
-🚀 Getting Started
-
-Requirements
-
-- Android device.
-- Windows PC.
-- Both devices connected to the same local network.
-- Android Studio for building the application.
-- Python installed on the PC.
-
-1. Clone the repository
-
-git clone https://github.com/Akbari-Girma/RemoteMouse.git
-cd RemoteMouse
-
-2. Configure authentication
-
-Set your own shared secret in:
-
-- Android: "MainActivity.kt" → "pairingSecret"
-- Python: "server.py" → "SHARED_SECRET"
-
-Both values must match.
-
-3. Start the PC server
-
-Run the Python server on your Windows PC:
-
-python server.py
-
-Make sure Windows Firewall allows the server to accept connections on TCP port "5000".
-
-4. Run the Android application
+### 3. Phone (app)
 
 1. Open the project in Android Studio.
-2. Allow Gradle to synchronize.
-3. Build and install the application on your Android device.
-4. Connect both devices to the same local network.
-5. Start the PC server.
-6. Open RemoteMouse and wait for automatic discovery and connection.
+2. Set `pairingSecret` (step 1).
+3. Make sure `AndroidManifest.xml` has the `INTERNET` permission and the activity has `android:windowSoftInputMode="adjustResize"` (this keeps the typing field above the on-screen keyboard).
+4. Run it on a phone connected to the same Wi-Fi as the PC.
 
-📌 Project Status
+## Using it
 
-RemoteMouse is an actively developed personal project.
+| Do this | To get this |
+|---|---|
+| Drag one finger on the touchpad | Move the cursor |
+| Tap once | Left click |
+| Drag two fingers up or down | Scroll |
+| LEFT / RIGHT buttons | Left and right click |
+| Keyboard button, then **Type** | Type with the phone's keyboard. Enter is the keyboard's send key |
+| In **Type**, tap Ctrl, Alt or Shift, then type a letter | A shortcut such as Ctrl+E or Alt+F. The modifier lets go by itself afterwards |
+| **Fn** panel | Esc, Tab, Win, arrows, F1-F12, Alt |
+| **Mod** panel | Arm Ctrl, Alt or Shift, then press a key in the Fn panel (for example Alt, then F4) |
 
-The current prototype implements the core remote-control experience, including touchpad gestures, keyboard input, automatic discovery, authentication, and connection recovery.
+## Troubleshooting
 
-Future development may include:
+The phone shows the reason under the status text when it can tell.
 
-- Improved touchpad gesture handling.
-- Additional keyboard functionality.
-- Better connection and error handling.
-- UI and usability improvements.
-- Further security enhancements.
+| Phone shows | Likely cause | Fix |
+|---|---|---|
+| "PC connected but didn't finish the handshake - is the latest server.py running?" | An older `server.py` is still running | Quit the tray icon (or close the old console), then start the current server |
+| "Pairing rejected - the secret on the phone and the PC don't match" | `SHARED_SECRET` and `pairingSecret` differ | Make them identical |
+| "Lost contact with the PC (no reply for 10s)" | The connection died silently | It retries on its own. If it never recovers, the server has stopped |
+| CONNECTING... or RECONNECTING... with no extra text | The phone cannot reach the PC | Check that the server is running, the firewall rule for `pythonw.exe`, and that the router does not isolate Wi-Fi clients |
 
-🎯 Project Goal
+To see what the server is doing, open `%LOCALAPPDATA%\RemoteMouse\server.log`, or run `python Server/server.py` in a console.
 
-The goal of RemoteMouse is to build a lightweight, practical remote-control tool while exploring real-world networking concepts such as TCP communication, service discovery, authentication, concurrency, and client-server architecture.
+## Security
 
----
+- Anyone who can reach the server must prove they know the shared secret before any input is accepted.
+- The secret is never sent. The server sends a random challenge and the phone replies with an HMAC-SHA256 of it, so a recorded handshake cannot be replayed.
+- **The input traffic itself is not encrypted.** Someone capturing packets on your network could read what you type. Use it on networks you trust.
+- The secret lives in the source code. Do not commit a real one.
 
-Built with Kotlin, Jetpack Compose, and Python.
+## Limitations
+
+- Windows server only (it uses Windows input APIs).
+- One phone at a time. A newer connection replaces the older one.
+- No encryption of the traffic (see Security).
+- Shortcut letters follow the PC's current keyboard layout. A character with no key on that layout is skipped.
+- Characters outside the Basic Multilingual Plane (many emoji) are skipped when typing.
+- The app has to be open to stay connected. There is no Android background service.
+- Known issues and ideas are listed in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#known-issues-and-ideas).
+
+## Project layout
+
+```
+Server/
+  server.py              the PC server
+  install_autostart.py   registers (or removes) the start-at-login task
+app/src/main/java/com/example/remotemouse/
+  MainActivity.kt        the whole Android app (one activity, Jetpack Compose)
+docs/
+  ARCHITECTURE.md        how it works and why
+  DEVLOG.md              the build history: problems, dead ends, fixes
+```
+
+## Testing status
+
+The server's networking logic (handshake, framing, reconnect behaviour, heartbeat, key release) was checked with scripted tests that use real sockets and fake Windows calls. Those scripts are not in the repository yet. The Android app and the Windows-specific parts (input injection, tray icon, login task) have been tested by hand on a real phone and PC.
+
+## How this was built
+
+Built iteratively with AI assistance (Claude, by Anthropic) for design discussion, code and debugging. The author chose the features, tested the builds on a real phone and PC, and reported the bugs that shaped the design. [docs/DEVLOG.md](docs/DEVLOG.md) tells that story.
+
+## License
+
+No license has been chosen yet. Add a `LICENSE` file if you want others to be able to reuse the code.

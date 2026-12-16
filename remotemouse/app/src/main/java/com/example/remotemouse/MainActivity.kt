@@ -60,6 +60,7 @@ import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 import javax.crypto.Mac
@@ -103,15 +104,33 @@ class MainActivity : ComponentActivity() {
     private var nsdManager: NsdManager? = null
     private var discoveryListener: NsdManager.DiscoveryListener? = null
 
-    // Accumulated, not-yet-sent movement. Touch events add to these and
-    // ping moveSignal; the writer loop wakes up immediately, drains both,
-    // and sends one MOVE. If the writer is still busy on the previous
-    // write when new deltas arrive, they just accumulate here and the
-    // (conflated) signal collapses to one wakeup - so bursts coalesce
-    // naturally under real backpressure, with no added latency otherwise.
+    // EVERYTHING sent to the PC goes through this one queue and one writer
+    // coroutine, in the order it was queued. Movement used to be the only
+    // thing with a single writer; every other command was written from its
+    // own short coroutine, so two commands sent back to back (KEY F4, then
+    // KEYUP ALT) could in theory reach the socket in the wrong order.
+    private val outgoing = Channel<String>(Channel.UNLIMITED)
+
+    // Movement is still coalesced so a fast swipe doesn't flood the queue:
+    // touch events add to these counters and queue at most ONE token; when
+    // the writer reaches that token it sends everything accumulated so far
+    // as a single MOVE. If the writer is busy, deltas just keep adding up -
+    // bursts coalesce under real backpressure, with no added latency
+    // otherwise. A token's position in the queue also keeps movement in
+    // order with the clicks and keys queued around it.
     private val pendingDx = AtomicInteger(0)
     private val pendingDy = AtomicInteger(0)
-    private val moveSignal = Channel<Unit>(Channel.CONFLATED)
+    private val moveQueued = AtomicBoolean(false)
+    private val moveToken = "\u0000move"
+
+    private fun queueMove(dx: Int, dy: Int) {
+        pendingDx.addAndGet(dx)
+        pendingDy.addAndGet(dy)
+
+        if (moveQueued.compareAndSet(false, true)) {
+            outgoing.trySend(moveToken)
+        }
+    }
 
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -163,23 +182,9 @@ class MainActivity : ComponentActivity() {
                 // Shared by the touchpad, the mouse buttons, and the
                 // keyboard field - one place that writes to the socket.
                 fun sendCommand(command: String) {
-
-                    scope.launch(Dispatchers.IO) {
-
-                        try {
-
-                            socket
-                                ?.getOutputStream()
-                                ?.write(
-                                    "$command\n"
-                                        .toByteArray()
-                                )
-
-                        } catch (e: Exception) {
-
-                            e.printStackTrace()
-                        }
-                    }
+                    // Queued, not written here: the single writer below
+                    // sends commands in exactly the order they arrive.
+                    outgoing.trySend(command)
                 }
 
                 // Modifier keys currently "held down" on the PC (CTRL /
@@ -233,34 +238,57 @@ class MainActivity : ComponentActivity() {
                         discoveredPort = port
                     }
 
-                    // Movement writer: one long-lived loop, independent
-                    // of any single connection. Suspends until moveSignal
-                    // fires, then drains and sends whatever accumulated.
-                    // If there's no live socket (never connected yet, or
-                    // between a drop and the next reconnect) the write
-                    // just no-ops/fails quietly - dropping a few mouse
-                    // deltas during a reconnect is harmless.
+                    // The one writer: a long-lived loop, independent of any
+                    // single connection, that sends everything in the order
+                    // it was queued (clicks, keys, text, pings and the
+                    // coalesced movement).
+                    //
+                    // With no live socket (never connected yet, or between
+                    // a drop and the next reconnect) queued commands are
+                    // dropped on purpose: a click made while disconnected
+                    // must not fire seconds later after reconnecting.
+                    //
+                    // If a write fails the connection is dead, so the socket
+                    // is closed. That wakes the supervisor's blocked read
+                    // and it reconnects - previously a failed write was
+                    // only printed and ignored.
                     scope.launch(Dispatchers.IO) {
 
-                        for (unused in moveSignal) {
+                        for (cmd in outgoing) {
 
-                            val dx = pendingDx.getAndSet(0)
-                            val dy = pendingDy.getAndSet(0)
+                            val line: String? =
+                                if (cmd == moveToken) {
 
-                            if (dx != 0 || dy != 0) {
+                                    // Must happen even when disconnected, or
+                                    // the flag would stay set and movement
+                                    // would never be queued again.
+                                    moveQueued.set(false)
+
+                                    val dx = pendingDx.getAndSet(0)
+                                    val dy = pendingDy.getAndSet(0)
+
+                                    if (dx != 0 || dy != 0) "MOVE $dx $dy" else null
+
+                                } else {
+                                    cmd
+                                }
+
+                            if (line == null) continue
+
+                            val sock = socket ?: continue
+
+                            try {
+
+                                sock.getOutputStream().write("$line\n".toByteArray())
+
+                            } catch (e: Exception) {
+
+                                e.printStackTrace()
 
                                 try {
-
-                                    socket
-                                        ?.getOutputStream()
-                                        ?.write(
-                                            "MOVE $dx $dy\n"
-                                                .toByteArray()
-                                        )
-
-                                } catch (e: Exception) {
-
-                                    e.printStackTrace()
+                                    sock.close()
+                                } catch (e2: Exception) {
+                                    e2.printStackTrace()
                                 }
                             }
                         }
@@ -388,24 +416,11 @@ class MainActivity : ComponentActivity() {
                                         while (isActive) {
                                             delay(3000)
 
-                                            try {
-                                                output.write("PING\n".toByteArray())
-                                                output.flush()
-                                            } catch (e: Exception) {
-                                                // Can't even write: the connection
-                                                // is gone. Closing the socket wakes
-                                                // the blocked read below so we fall
-                                                // through to reconnecting.
-                                                e.printStackTrace()
-
-                                                try {
-                                                    sock.close()
-                                                } catch (e2: Exception) {
-                                                    e2.printStackTrace()
-                                                }
-
-                                                break
-                                            }
+                                            // Same ordered queue as everything
+                                            // else. If the write fails, the
+                                            // writer closes the socket, which
+                                            // wakes the blocked read below.
+                                            outgoing.trySend("PING")
                                         }
                                     }
 
@@ -570,9 +585,7 @@ class MainActivity : ComponentActivity() {
                                                     val moveY = dy.toInt()
 
                                                     if (moveX != 0 || moveY != 0) {
-                                                        pendingDx.addAndGet(moveX)
-                                                        pendingDy.addAndGet(moveY)
-                                                        moveSignal.trySend(Unit)
+                                                        queueMove(moveX, moveY)
                                                     }
                                                 }
 
@@ -800,6 +813,45 @@ class MainActivity : ComponentActivity() {
 
                                 KeyboardPanel.TEXT -> {
 
+                                    // Ctrl/Alt/Shift live here too, so a
+                                    // shortcut like Ctrl+E is "tap Ctrl,
+                                    // then type E" without leaving the
+                                    // panel (leaving it would hide the
+                                    // keyboard). While one is armed, typed
+                                    // characters go out as real key presses.
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(bottom = 6.dp),
+
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+
+                                        listOf("CTRL", "ALT", "SHIFT").forEach { mod ->
+
+                                            val armed = armedModifiers.contains(mod)
+
+                                            Button(
+                                                onClick = { toggleModifier(mod) },
+                                                modifier = Modifier.weight(1f),
+                                                enabled = connected,
+                                                contentPadding = PaddingValues(
+                                                    horizontal = 4.dp,
+                                                    vertical = 4.dp
+                                                ),
+                                                colors = if (armed) {
+                                                    ButtonDefaults.buttonColors(
+                                                        containerColor = Color(0xFF4CAF50)
+                                                    )
+                                                } else {
+                                                    ButtonDefaults.buttonColors()
+                                                }
+                                            ) {
+                                                Text(mod, fontSize = 12.sp)
+                                            }
+                                        }
+                                    }
+
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
 
@@ -813,6 +865,16 @@ class MainActivity : ComponentActivity() {
 
                                                 val old = typedText
 
+                                                // Whether the field should end up
+                                                // showing newValue. A character
+                                                // typed while a modifier is armed
+                                                // is a shortcut key press, not
+                                                // text, so it is NOT kept in the
+                                                // field - otherwise a later
+                                                // Backspace would delete something
+                                                // on the PC that was never typed.
+                                                var keepNewValue = true
+
                                                 when {
 
                                                     // Characters appended at the
@@ -824,7 +886,26 @@ class MainActivity : ComponentActivity() {
                                                         val appended =
                                                             newValue.substring(old.length)
 
-                                                        sendCommand("TYPE $appended")
+                                                        if (armedModifiers.isNotEmpty()) {
+
+                                                            // Send real key presses so
+                                                            // they combine with the held
+                                                            // modifier (Ctrl+E). Plain
+                                                            // TYPE injects Unicode text,
+                                                            // which shortcuts ignore.
+                                                            appended.forEach { ch ->
+                                                                if (!ch.isSurrogate()) {
+                                                                    sendCommand("KEYCHAR ${ch.code}")
+                                                                }
+                                                            }
+
+                                                            keepNewValue = false
+
+                                                        } else {
+
+                                                            sendCommand("TYPE $appended")
+                                                        }
+
                                                         releaseArmedModifiers()
                                                     }
 
@@ -863,7 +944,9 @@ class MainActivity : ComponentActivity() {
                                                     }
                                                 }
 
-                                                typedText = newValue
+                                                if (keepNewValue) {
+                                                    typedText = newValue
+                                                }
                                             },
 
                                             singleLine = true,

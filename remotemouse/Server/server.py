@@ -154,6 +154,12 @@ def announce_loop():
 
 user32 = ctypes.windll.user32
 
+# VkKeyScanW answers "which key (and which Shift/Ctrl/Alt state) types this
+# character on the PC's current keyboard layout?". It returns a SHORT, so say
+# so - the default (int) would pick up unrelated bits above the low 16.
+user32.VkKeyScanW.argtypes = [ctypes.c_wchar]
+user32.VkKeyScanW.restype = ctypes.c_short
+
 MOUSEEVENTF_MOVE = 0x0001
 MOUSEEVENTF_LEFTDOWN = 0x0002
 MOUSEEVENTF_LEFTUP = 0x0004
@@ -269,6 +275,48 @@ def press_key(vk):
     user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
 
 
+# Bits of VkKeyScanW's high byte: which modifiers a character needs.
+_SHIFT_STATE_BITS = ((1, "SHIFT"), (2, "CTRL"), (4, "ALT"))
+
+
+def press_char(ch, held):
+    """
+    Press the physical key that produces `ch` on the PC's current keyboard
+    layout, as a real key press.
+
+    This is the difference from type_text(), which injects Unicode
+    characters: an injected character does not take part in shortcuts,
+    but a real key press combines with any modifier that is held down.
+    That is what makes Ctrl+E, Alt+F and so on work.
+
+    Returns False if the current layout has no key for the character.
+    """
+    result = user32.VkKeyScanW(ch)
+
+    if result == -1:
+        return False
+
+    vk = result & 0xFF
+    needed = (result >> 8) & 0xFF
+
+    # Some characters need a modifier on this layout (a capital letter
+    # needs Shift). Press the ones that aren't already held, and let go of
+    # only those afterwards - never of something the phone is holding.
+    added = []
+
+    for bit, name in _SHIFT_STATE_BITS:
+        if needed & bit and name not in held:
+            user32.keybd_event(MODIFIER_KEYS[name], 0, 0, 0)
+            added.append(name)
+
+    press_key(vk)
+
+    for name in reversed(added):
+        user32.keybd_event(MODIFIER_KEYS[name], 0, KEYEVENTF_KEYUP, 0)
+
+    return True
+
+
 def _send_unicode_char(code_unit, key_up):
     extra = ctypes.c_ulong(0)
     flags = KEYEVENTF_UNICODE | (KEYEVENTF_KEYUP if key_up else 0)
@@ -333,6 +381,13 @@ def handle_message(message, held):
         # No print here either - fires per keystroke (or per batch of
         # keystrokes) while typing.
         type_text(rest)
+
+    elif command == "KEYCHAR":
+        # One character, given as its code point number, pressed as a real
+        # key so it combines with held modifiers (Ctrl+E). The phone sends
+        # this instead of TYPE while a modifier is armed.
+        if not press_char(chr(int(rest)), held):
+            print("No key for character code", rest, "on this keyboard layout")
 
     elif command == "BACKSPACE":
         count = int(rest) if rest else 1
@@ -533,13 +588,17 @@ def handle_client(connection, address):
             # next packet happened to arrive.
             while "\n" in buffer:
                 line, buffer = buffer.split("\n", 1)
-                message = line.strip()
+                # Only the line ending is removed. A full strip() also ate
+                # spaces that are part of the command: typing a lone space
+                # arrives as "TYPE " plus a space, which became just "TYPE"
+                # and typed nothing.
+                message = line.rstrip("\r")
 
-                if message == "PING":
+                if message.strip() == "PING":
                     connection.sendall(b"PONG\n")
                     continue
 
-                if message:
+                if message.strip():
                     try:
                         handle_message(message, held)
                     except Exception as e:

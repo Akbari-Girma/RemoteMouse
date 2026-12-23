@@ -98,6 +98,7 @@ Commands are UTF-8 text, one per line, terminated by `\n`. Only the first space 
 | `LEFT_CLICK`, `RIGHT_CLICK` | phone to PC | Click |
 | `SCROLL <n>` | phone to PC | Mouse wheel; sign gives direction |
 | `TYPE <text>` | phone to PC | Type the text (may contain spaces) |
+| `KEYCHAR <code>` | phone to PC | Press the key that types this character (a Unicode code point number) as a real key press, so it combines with held modifiers |
 | `BACKSPACE <n>` | phone to PC | Press Backspace n times |
 | `ENTER` | phone to PC | Press Enter |
 | `KEY <name>` | phone to PC | Press and release a special key: `ESC TAB WIN UP DOWN LEFT RIGHT F1`...`F12` |
@@ -109,22 +110,31 @@ TCP is a stream, not a list of messages. One `recv()` can return several command
 
 ## Android app internals
 
-### Touch to network (movement)
+### The outgoing queue
+
+Everything the phone sends goes through one FIFO queue and one writer coroutine, so commands reach the socket in exactly the order they were issued. That matters for pairs such as `KEY F4` followed by `KEYUP ALT`, where the release must not overtake the key press.
 
 ```mermaid
 flowchart LR
-  T["Touch events, 60-120 per second"] --> D["pendingDx and pendingDy (atomic counters)"]
-  T --> S["moveSignal (conflated channel)"]
-  S --> W["One writer coroutine"]
-  D --> W
-  W --> N["MOVE dx dy"]
+  K["Clicks, keys, text, heartbeat"] --> Q["outgoing queue (FIFO)"]
+  T["Touch events, 60-120 per second"] --> C["pendingDx and pendingDy (atomic counters)"]
+  T -- "queues at most one token" --> Q
+  Q --> W["One writer coroutine"]
+  C --> W
+  W --> N["socket"]
 ```
 
-Each touch event adds its movement to two atomic counters and pings a conflated channel. A single writer coroutine wakes up, takes whatever has accumulated, and sends one `MOVE`.
+Movement is coalesced so a fast swipe cannot flood the queue:
 
-- When the network keeps up, every touch is sent almost immediately. There is no timer and no artificial delay.
-- When the network falls behind, extra pings collapse into one, and the counters still hold the full distance. Nothing is lost; the cursor simply moves in larger steps.
-- Only one coroutine writes movement, so movements cannot be reordered.
+- Each touch event adds its movement to two atomic counters and queues at most one *move token*.
+- When the writer reaches the token it takes everything accumulated and sends a single `MOVE`.
+- When the network keeps up, every touch is sent almost immediately: no timer, no artificial delay. When it falls behind, the counters keep adding up, so nothing is lost; the cursor simply moves in larger steps.
+- The token sits in the same queue as every other command, so movement made before a click is sent before it.
+
+Two more rules of the writer:
+
+- With no live connection, queued commands are dropped on purpose. A click made while disconnected must not fire seconds later, after reconnecting.
+- If a write fails, the writer closes the socket. That wakes the supervisor's blocked read and it reconnects.
 
 ### Gestures
 
@@ -150,13 +160,16 @@ When an attempt fails, the screen says why if it can tell: a rejected secret, a 
 
 The keyboard button opens a panel docked at the bottom with a toolbar to switch between three panels.
 
-- **Type:** a text field whose changes are diffed against the previous value.
+- **Type:** a text field whose changes are diffed against the previous value. Ctrl, Alt and Shift toggles sit above it, so a shortcut is "tap Ctrl, type E" without leaving the panel.
 
   | Change seen | Sent |
   |---|---|
   | Characters added at the end | `TYPE <added text>` |
+  | Characters added while a modifier is armed | `KEYCHAR <code>` for each, then the modifiers are released. They are not kept in the field |
   | Characters removed from the end | `BACKSPACE <count>` |
   | Anything else (autocorrect mid-word, paste, cursor edit) | `BACKSPACE <old length>`, then `TYPE <whole new text>` |
+
+  A character typed while a modifier is armed is a shortcut key press, not text, so it is left out of the field. Otherwise a later Backspace would delete something on the PC that was never typed there.
 
 - **Fn:** buttons for the special keys, sent as `KEY <name>`.
 - **Mod:** Ctrl, Alt and Shift as toggles. Arming sends `KEYDOWN`. After the next key sent from any panel, every armed modifier is released with `KEYUP`, so none can stay stuck. Alt is also in the Fn grid so Alt+F4 does not need a panel switch.
@@ -189,8 +202,9 @@ The keyboard button opens a panel docked at the bottom with a toolbar to switch 
 | Clicks, wheel | `mouse_event` | Simple and sufficient |
 | Special keys, Backspace, Enter, modifiers | `keybd_event` with virtual-key codes | Real key codes, so they combine correctly with held modifiers |
 | Typed text | `SendInput` with `KEYEVENTF_UNICODE` | Works for any character regardless of keyboard layout |
+| Letters typed while a modifier is armed | `VkKeyScanW` to find the key, then `keybd_event` | A real key press, so it combines with held modifiers (Ctrl+E). It also presses Shift itself for a capital, unless Shift is already held |
 
-The trade-off in the last row: Unicode injection does not behave like a physical key press, so combining typed letters with Ctrl or Alt (for example Ctrl+C) is unreliable.
+Unicode injection does not behave like a physical key press, so it cannot take part in shortcuts. That is why the phone sends `KEYCHAR` instead of `TYPE` while a modifier is armed. `KEYCHAR` follows the PC's current keyboard layout; a character with no key on it is skipped.
 
 ### Running in the background
 
@@ -231,13 +245,13 @@ What it does not do:
 | Decision | Why | Cost |
 |---|---|---|
 | Raw TCP with newline-delimited text | Low latency, tiny, easy to debug and to test | Framing has to be done by hand on both sides |
-| Conflated channel plus accumulators for movement | No added delay when the network is fast; coalesces only when it falls behind | A little more machinery than "write on every touch" |
+| One outgoing queue for every command, with coalesced movement | Guarantees order, one place to handle failed writes, and no added delay when the network is fast | A little more machinery than writing directly |
 | Application-level heartbeat | Detects connections that die silently | A few bytes of traffic every 3 s |
 | Phone waits for `PONG` before showing connected | `AUTH_OK` is not proof the server is processing the connection | One extra round trip when connecting |
 | HMAC challenge-response, not a plain PIN | Nothing secret on the wire; replay-proof | More code than a PIN; still no encryption |
 | Task Scheduler logon task, not a service | Input injection needs the user's interactive session | Starts at login, not at boot |
 | Newest connection wins | A stale connection cannot block a returning phone | A second phone would kick the first one off |
-| Unicode `SendInput` for text | Any character, any layout, works with autocorrect | Typed letters do not combine with Ctrl and Alt |
+| Unicode `SendInput` for text, real key presses (`KEYCHAR`) while a modifier is armed | Normal typing supports any character and autocorrect; shortcuts need genuine key presses | Two code paths, and shortcuts follow the PC's keyboard layout |
 | Sticky "arm then auto-release" modifiers | Fits a touchscreen; nothing stays stuck | Needs a second tap for combos |
 | Docked panel, no modal or shadow | A shadowed modal read as "floating" and felt disconnected | Panel shares the screen with the touchpad |
 
@@ -253,6 +267,7 @@ What it does not do:
 | Old `server.py` still running | Phone times out in the handshake and says to run the latest server |
 | Wrong secret | Server answers `AUTH_FAIL` and closes; phone shows the pairing message |
 | A stranger connects and says nothing | Dropped after 5 s; thread per connection means nobody else waits |
+| A write to the PC fails | The writer closes the socket, so the phone reconnects instead of carrying on with a dead connection |
 | Malformed command | Logged and skipped; the session continues |
 | Tray icon fails to start | Logged; the server keeps serving |
 | Second copy launched | Exits quietly (named mutex) |
@@ -261,7 +276,6 @@ What it does not do:
 
 Known issues:
 
-- **Command ordering.** Movement has a single writer, but every other command is sent from its own short coroutine. Two commands sent back to back (for example `KEY F4` followed by `KEYUP ALT`) are almost always written in order but nothing guarantees it. A single outgoing queue for all commands would fix this.
 - **Secret in source.** Both sides hardcode the secret. A first-run pairing screen that stores it would be better.
 - **Partial UTF-8 at packet boundaries.** The server decodes each packet separately, so a multi-byte character split across two packets could be damaged. An incremental decoder would fix it.
 - **Duplicate files in the tree.** Any stray copy of `MainActivity.kt` inside the source folder breaks the build (duplicate declarations).

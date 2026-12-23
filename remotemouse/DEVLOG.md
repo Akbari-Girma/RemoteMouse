@@ -97,7 +97,7 @@ and a Python script that read those lines and moved the cursor with `GetCursorPo
 - A panel of special keys (Esc, Tab, Win, arrows, F1-F12) sent as `KEY <name>` using real virtual-key codes.
 - Ctrl, Alt and Shift as "armed" toggles: arming holds the key down on the PC, and the next key releases it. This matches a touchscreen and avoids stuck keys.
 
-**Limitation found at design time.** Armed modifiers combine correctly with the special-keys panel but not reliably with letters typed in the text field, because those go through Unicode injection (see 4). This is documented in the README rather than hidden.
+**Limitation found at design time.** Armed modifiers combine correctly with the special-keys panel but not reliably with letters typed in the text field, because those go through Unicode injection (see 4). This is documented in the README rather than hidden. It was fixed later; see 16.
 
 ## 7. Choosing between panels, and a compile error
 
@@ -209,6 +209,39 @@ and a Python script that read those lines and moved the cursor with `GetCursorPo
 - Commit often and **push**; the push is what makes the backup real.
 - A version history in Git replaces folders called "prototype 1" to "prototype 16".
 
+## 16. Shortcuts like Ctrl+E did not work
+
+**Problem.** Ctrl plus a letter (Ctrl+E, and every other letter) did nothing useful.
+
+**Cause.** Letters typed in the text field reach the PC as injected Unicode characters (entry 4). Windows treats those as text input, not as key presses, so a held Ctrl does not turn them into a shortcut. The limitation had been spotted at design time (entry 6) and written down, but it made shortcuts effectively unusable.
+
+**Fix.** While a modifier is armed, the phone sends each typed character as `KEYCHAR <code>` instead of `TYPE`. The server asks Windows which key produces that character on the PC's current keyboard layout (`VkKeyScanW`) and presses it as a real key. If the layout needs Shift for the character (a capital), the server presses Shift itself, but only if it is not already held, and lets go of only what it pressed.
+
+**Details that mattered.**
+
+- A character typed as a shortcut is not kept in the text field. Otherwise a later Backspace would delete something on the PC that was never typed there.
+- Ctrl, Alt and Shift toggles were added to the Type panel. Switching to the Mod panel hides the on-screen keyboard, so "arm Ctrl, then type E" would have meant switching panels and back.
+
+**Lesson.** Writing a limitation down is not the same as fixing it. Revisit the ones that block real use.
+
+## 17. Commands could be sent out of order
+
+**Problem.** Movement had a single writer, but every other command was written from its own short coroutine. Two commands sent back to back, such as `KEY F4` followed by `KEYUP ALT` for Alt+F4, were almost always written in order but nothing guaranteed it. A failed write was also only printed and ignored.
+
+**Fix.** One FIFO queue and one writer coroutine for everything, including the heartbeat. Movement still coalesces: touch events add to counters and queue at most one token, and the writer turns the token into a single `MOVE`. Commands queued while disconnected are dropped on purpose, and a failed write closes the socket so the phone reconnects.
+
+**Lesson.** If order matters, make it a property of the design (one queue) instead of something that is usually true.
+
+## 18. Typed spaces were being thrown away
+
+**Problem.** Found while designing entry 16, not reported by anyone. The server removed whitespace from both ends of every received line. Typing a space on its own arrives as `TYPE` followed by a space, which became just `TYPE` and typed nothing. A trailing space was lost the same way. Phone keyboards usually send a space as its own keystroke, so words typed one at a time would have run together.
+
+**Why it was missed.** The earlier test sent text with a space in the middle, which worked. Nobody tested a lone space or a trailing space.
+
+**Fix.** Only the line ending is removed. A new test covers lone, leading, trailing and inner spaces, and Windows-style line endings.
+
+**Lesson.** Test the edges of text: empty, a single space, and spaces at the start and end.
+
 ## Lessons, in short
 
 1. Diagnose before optimising. The biggest speed-up was a server bug, not a client rewrite.
@@ -218,6 +251,7 @@ and a Python script that read those lines and moved the cursor with `GetCursorPo
 5. Measure liveness where it matters, with a heartbeat, and do not trust a socket that merely exists.
 6. Keep two programs that must match easy to tell apart, so a version mismatch is obvious.
 7. Back up with Git from the start, and push.
+8. Test the boundaries of text input (empty, one space, leading and trailing whitespace), and fix limitations that block real use instead of only documenting them.
 
 ## Open items
 

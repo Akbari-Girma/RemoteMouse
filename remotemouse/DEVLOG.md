@@ -242,6 +242,25 @@ and a Python script that read those lines and moved the cursor with `GetCursorPo
 
 **Lesson.** Test the edges of text: empty, a single space, and spaces at the start and end.
 
+## 19. A command layer
+
+**Request.** A collection of shortcuts to open things, shut down and so on, like KDE Connect's "run command".
+
+**The decision that shaped it.** Where does the list live? If the phone could send command lines, anyone who got the pairing secret could run anything on the PC. So the list lives in a file on the PC and the phone can only ask for an entry by `id`. It never even receives the command lines. With that, a leaked secret can only do what the PC's owner chose to list.
+
+**Details that mattered.**
+
+- Entries are referenced by a stable `id`, not by position, so editing the file while the phone is connected cannot make the phone run a different command from the one it showed.
+- The file is re-read on every request, and a bad entry or a broken file is skipped, never fatal.
+- Dangerous entries are marked `confirm`. The phone shows a dialog, but the server also refuses them without the confirmation, so the check does not depend on the phone behaving.
+- Programs start from a list of arguments, not through a shell, so there is no quoting to get wrong.
+- Sleep calls Windows directly. The well-known `rundll32` shortcut hibernates instead of sleeping when hibernation is enabled.
+- The toolbar needed tighter buttons to fit a fifth entry.
+
+**A test that was wrong.** The first version of the "list never reveals the command lines" check failed on the word `shutdown`. That is the command's *id*, which is meant to be visible. The check was rewritten to say what actually matters: each entry has exactly the four public fields, and none of the command lines appear.
+
+**Lesson.** Decide who holds the power before building the feature. And when a test fails, ask whether the test or the code is wrong before changing either.
+
 ## Lessons, in short
 
 1. Diagnose before optimising. The biggest speed-up was a server bug, not a client rewrite.
@@ -252,6 +271,7 @@ and a Python script that read those lines and moved the cursor with `GetCursorPo
 6. Keep two programs that must match easy to tell apart, so a version mismatch is obvious.
 7. Back up with Git from the start, and push.
 8. Test the boundaries of text input (empty, one space, leading and trailing whitespace), and fix limitations that block real use instead of only documenting them.
+9. When the phone is given power over the PC, keep the list of what it may do on the PC, so the pairing secret is not the only protection.
 
 ## Open items
 

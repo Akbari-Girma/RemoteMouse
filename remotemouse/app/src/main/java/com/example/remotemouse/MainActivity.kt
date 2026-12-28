@@ -20,16 +20,21 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -63,6 +68,8 @@ import java.net.SocketTimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
+import org.json.JSONArray
+
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
@@ -70,7 +77,17 @@ import javax.crypto.spec.SecretKeySpec
 // Which single panel of the pop-up keyboard is currently showing -
 // only one at a time, picked from the toolbar, instead of stacking
 // the text field, special keys, and modifiers all at once.
-enum class KeyboardPanel { TEXT, SPECIAL, MODIFIERS }
+enum class KeyboardPanel { TEXT, SPECIAL, MODIFIERS, COMMANDS }
+
+
+// One shortcut from the PC's commands.json. The phone only ever sees the
+// name and icon - never the command line - and asks for it by id.
+data class ServerCommand(
+    val id: String,
+    val name: String,
+    val icon: String,
+    val confirm: Boolean
+)
 
 
 // Thrown when the PC answers the pairing challenge but refuses us - kept
@@ -162,6 +179,21 @@ class MainActivity : ComponentActivity() {
                     mutableStateOf<String?>(null)
                 }
 
+                // The PC's list of shortcuts (fetched when connected and
+                // whenever the Cmd panel opens), a short result message,
+                // and a command waiting for the user to confirm it.
+                var commandList by remember {
+                    mutableStateOf<List<ServerCommand>>(emptyList())
+                }
+
+                var commandStatus by remember {
+                    mutableStateOf<String?>(null)
+                }
+
+                var pendingCommand by remember {
+                    mutableStateOf<ServerCommand?>(null)
+                }
+
                 var showKeyboard by remember {
                     mutableStateOf(false)
                 }
@@ -185,6 +217,56 @@ class MainActivity : ComponentActivity() {
                     // Queued, not written here: the single writer below
                     // sends commands in exactly the order they arrive.
                     outgoing.trySend(command)
+                }
+
+                // Lines the PC sends back besides PONG: the list of shortcuts
+                // and the result of running one.
+                fun handleServerLine(line: String) {
+                    when {
+
+                        line.startsWith("COMMANDS ") -> {
+                            try {
+                                val array = JSONArray(line.removePrefix("COMMANDS "))
+
+                                val parsed = (0 until array.length()).map { i ->
+                                    val o = array.getJSONObject(i)
+
+                                    ServerCommand(
+                                        id = o.getString("id"),
+                                        name = o.getString("name"),
+                                        icon = o.optString("icon", ""),
+                                        confirm = o.optBoolean("confirm", false)
+                                    )
+                                }
+
+                                runOnUiThread { commandList = parsed }
+
+                            } catch (e: Exception) {
+                                e.printStackTrace()
+                            }
+                        }
+
+                        line.startsWith("RUN_OK ") -> {
+                            val id = line.removePrefix("RUN_OK ").trim()
+                            val name = commandList.firstOrNull { it.id == id }?.name ?: id
+
+                            runOnUiThread { commandStatus = "Sent: $name" }
+                        }
+
+                        line.startsWith("RUN_ERR ") -> {
+                            val detail = line.removePrefix("RUN_ERR ")
+
+                            runOnUiThread { commandStatus = "Failed: $detail" }
+                        }
+                    }
+                }
+
+                // Let the result message disappear by itself.
+                LaunchedEffect(commandStatus) {
+                    if (commandStatus != null) {
+                        delay(3000)
+                        commandStatus = null
+                    }
                 }
 
                 // Modifier keys currently "held down" on the PC (CTRL /
@@ -424,12 +506,18 @@ class MainActivity : ComponentActivity() {
                                         }
                                     }
 
+                                    // Fetch the PC's shortcut list now, so the
+                                    // Cmd panel is ready the first time it opens.
+                                    sendCommand("COMMANDS")
+
                                     try {
                                         // null = server closed it cleanly; an
                                         // exception (incl. the 10s timeout) = it
-                                        // died or went silent.
-                                        while (reader.readLine() != null) {
-                                            // PONGs - each one just proves it's alive
+                                        // died or went silent. PONGs just prove
+                                        // it's alive; other lines are replies.
+                                        while (true) {
+                                            val line = reader.readLine() ?: break
+                                            handleServerLine(line)
                                         }
                                     } finally {
                                         heartbeat.cancel()
@@ -758,7 +846,8 @@ class MainActivity : ComponentActivity() {
                                     onClick = { keyboardPanel = KeyboardPanel.TEXT },
                                     modifier = Modifier.weight(1f),
                                     enabled = connected,
-                                    colors = panelColors(KeyboardPanel.TEXT)
+                                    colors = panelColors(KeyboardPanel.TEXT),
+                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
                                 ) {
                                     Text("⌨")
                                 }
@@ -767,7 +856,8 @@ class MainActivity : ComponentActivity() {
                                     onClick = { keyboardPanel = KeyboardPanel.SPECIAL },
                                     modifier = Modifier.weight(1f),
                                     enabled = connected,
-                                    colors = panelColors(KeyboardPanel.SPECIAL)
+                                    colors = panelColors(KeyboardPanel.SPECIAL),
+                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
                                 ) {
                                     Text("Fn")
                                 }
@@ -776,9 +866,20 @@ class MainActivity : ComponentActivity() {
                                     onClick = { keyboardPanel = KeyboardPanel.MODIFIERS },
                                     modifier = Modifier.weight(1f),
                                     enabled = connected,
-                                    colors = panelColors(KeyboardPanel.MODIFIERS)
+                                    colors = panelColors(KeyboardPanel.MODIFIERS),
+                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
                                 ) {
                                     Text("Mod")
+                                }
+
+                                Button(
+                                    onClick = { keyboardPanel = KeyboardPanel.COMMANDS },
+                                    modifier = Modifier.weight(1f),
+                                    enabled = connected,
+                                    colors = panelColors(KeyboardPanel.COMMANDS),
+                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
+                                ) {
+                                    Text("Cmd")
                                 }
 
                                 Button(
@@ -790,7 +891,9 @@ class MainActivity : ComponentActivity() {
                                         softKeyboardController?.hide()
                                     },
 
-                                    enabled = connected
+                                    enabled = connected,
+
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
 
                                 ) {
 
@@ -1104,6 +1207,91 @@ class MainActivity : ComponentActivity() {
                                         }
                                     }
                                 }
+
+                                KeyboardPanel.COMMANDS -> {
+
+                                    // Shortcuts defined on the PC in
+                                    // commands.json. The phone only gets names
+                                    // and icons and asks for one by id, so it
+                                    // can never run anything the PC's owner
+                                    // didn't list.
+                                    commandStatus?.let { message ->
+                                        Text(
+                                            text = message,
+                                            color = Color.White,
+                                            fontSize = 12.sp,
+                                            modifier = Modifier.padding(bottom = 6.dp)
+                                        )
+                                    }
+
+                                    if (commandList.isEmpty()) {
+
+                                        Text(
+                                            text = if (connected)
+                                                "No commands yet. Edit commands.json on the PC " +
+                                                    "(tray icon > Edit commands)."
+                                            else
+                                                "Connect to the PC to load its commands.",
+                                            color = Color.White,
+                                            fontSize = 12.sp
+                                        )
+
+                                    } else {
+
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(max = 260.dp)
+                                                .verticalScroll(rememberScrollState())
+                                        ) {
+
+                                            commandList.chunked(3).forEach { row ->
+
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .padding(vertical = 2.dp),
+
+                                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                                ) {
+
+                                                    row.forEach { cmd ->
+
+                                                        Button(
+                                                            onClick = {
+                                                                if (cmd.confirm) {
+                                                                    pendingCommand = cmd
+                                                                } else {
+                                                                    sendCommand("RUN ${cmd.id}")
+                                                                }
+                                                            },
+                                                            modifier = Modifier.weight(1f),
+                                                            enabled = connected,
+                                                            contentPadding = PaddingValues(
+                                                                horizontal = 4.dp,
+                                                                vertical = 8.dp
+                                                            )
+                                                        ) {
+                                                            Text(
+                                                                text = if (cmd.icon.isNotEmpty())
+                                                                    "${cmd.icon} ${cmd.name}"
+                                                                else
+                                                                    cmd.name,
+                                                                fontSize = 12.sp,
+                                                                maxLines = 2
+                                                            )
+                                                        }
+                                                    }
+
+                                                    // Keep a short last row aligned with the rest.
+                                                    repeat(3 - row.size) {
+                                                        Spacer(modifier = Modifier.weight(1f))
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
 
@@ -1114,7 +1302,40 @@ class MainActivity : ComponentActivity() {
                             } else {
                                 softKeyboardController?.hide()
                             }
+
+                            if (keyboardPanel == KeyboardPanel.COMMANDS) {
+                                // Ask again every time the panel opens, so
+                                // edits made to commands.json on the PC show
+                                // up without reconnecting.
+                                sendCommand("COMMANDS")
+                            }
                         }
+                    }
+
+                    // "Are you sure?" for commands marked confirm (shut down,
+                    // restart...). The server refuses these unless the
+                    // confirmation is sent, so this isn't only cosmetic.
+                    pendingCommand?.let { cmd ->
+                        AlertDialog(
+                            onDismissRequest = { pendingCommand = null },
+                            title = { Text(cmd.name) },
+                            text = { Text("Run \"${cmd.name}\" on the PC?") },
+                            confirmButton = {
+                                TextButton(
+                                    onClick = {
+                                        sendCommand("RUN ${cmd.id} CONFIRM")
+                                        pendingCommand = null
+                                    }
+                                ) {
+                                    Text("Confirm")
+                                }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = { pendingCommand = null }) {
+                                    Text("Cancel")
+                                }
+                            }
+                        )
                     }
                 }
             }

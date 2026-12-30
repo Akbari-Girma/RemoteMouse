@@ -17,6 +17,9 @@ import ctypes.wintypes
 import atexit
 import hmac
 import hashlib
+import json
+import re
+import subprocess
 import threading
 import time
 
@@ -52,6 +55,9 @@ APP_DIR = os.path.join(
 
 # Set in main() when running without a console (pythonw).
 LOG_PATH = None
+
+# The command layer's list of things the phone is allowed to trigger.
+COMMANDS_PATH = os.path.join(APP_DIR, "commands.json")
 
 
 # ======================================================================
@@ -493,6 +499,241 @@ def authenticate(connection):
 
 
 # ======================================================================
+# Command layer: named shortcuts the phone can trigger (like KDE Connect's
+# "run command")
+# ======================================================================
+#
+# The list lives on the PC, in commands.json, and the phone can only ask
+# for an entry BY ID. It cannot send a command line of its own. That is
+# the whole security idea: if the pairing secret ever leaked, the worst
+# anyone could do is trigger what the owner of this PC chose to list -
+# not run arbitrary programs.
+#
+# The file is re-read on every request, so edits apply immediately with
+# no restart. Each entry has an "id", a "name", and exactly ONE of:
+#
+#   "run":    a program and its arguments, e.g. ["notepad.exe"]
+#             (a plain string is also accepted and runs through the shell)
+#   "open":   a file, folder or web address to open with its default app
+#   "action": a built-in - "lock", "sleep" or "hibernate"
+#
+# Optional: "icon" (an emoji), "confirm": true (the phone asks "are you
+# sure?" and the server insists on that confirmation), "console": true
+# (show a console window for "run" instead of hiding it). %VARIABLES%
+# such as %USERPROFILE% are expanded in "run" and "open".
+
+def _action_lock():
+    user32.LockWorkStation()
+
+
+def _action_sleep():
+    # Called directly (not through rundll32) because the rundll32 route
+    # hibernates instead of sleeping when hibernation is enabled.
+    ctypes.windll.powrprof.SetSuspendState(False, False, False)
+
+
+def _action_hibernate():
+    ctypes.windll.powrprof.SetSuspendState(True, False, False)
+
+
+ACTIONS = {
+    "lock": _action_lock,
+    "sleep": _action_sleep,
+    "hibernate": _action_hibernate,
+}
+
+DEFAULT_COMMANDS = [
+    {"id": "lock", "name": "Lock screen", "icon": "\U0001F512", "action": "lock"},
+    {"id": "sleep", "name": "Sleep", "icon": "\U0001F634", "confirm": True, "action": "sleep"},
+    {"id": "shutdown", "name": "Shut down", "icon": "\u23FB", "confirm": True,
+     "run": ["shutdown", "/s", "/t", "0"]},
+    {"id": "restart", "name": "Restart", "icon": "\U0001F504", "confirm": True,
+     "run": ["shutdown", "/r", "/t", "0"]},
+    {"id": "explorer", "name": "File Explorer", "icon": "\U0001F4C1", "run": ["explorer.exe"]},
+    {"id": "taskmgr", "name": "Task Manager", "icon": "\U0001F4CA", "run": ["taskmgr.exe"]},
+    {"id": "notepad", "name": "Notepad", "icon": "\U0001F4DD", "run": ["notepad.exe"]},
+    {"id": "calc", "name": "Calculator", "icon": "\U0001F9EE", "run": ["calc.exe"]},
+    {"id": "downloads", "name": "Downloads", "icon": "\u2B07", "open": "%USERPROFILE%\\Downloads"},
+    {"id": "github", "name": "GitHub", "icon": "\U0001F310", "open": "https://github.com"},
+]
+
+_COMMAND_ID = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
+_COMMAND_KINDS = ("run", "open", "action")
+
+
+def ensure_default_commands():
+    """Create commands.json with a starter list if there isn't one yet."""
+    if os.path.exists(COMMANDS_PATH):
+        return
+
+    os.makedirs(os.path.dirname(COMMANDS_PATH), exist_ok=True)
+
+    with open(COMMANDS_PATH, "w", encoding="utf-8") as f:
+        json.dump(
+            {
+                "_help": "Each command needs an id and a name, and exactly one of "
+                         "run, open or action. Edits apply the next time the phone "
+                         "opens its Cmd panel. See the README.",
+                "commands": DEFAULT_COMMANDS,
+            },
+            f,
+            indent=2,
+            ensure_ascii=False,
+        )
+
+
+def _command_problem(entry, seen_ids):
+    """Why an entry can't be used, or None if it is fine."""
+    if not isinstance(entry, dict):
+        return "it is not an object"
+
+    cid = entry.get("id")
+
+    if not isinstance(cid, str) or not _COMMAND_ID.match(cid):
+        return "id must be 1-40 letters, digits, - or _"
+
+    if cid in seen_ids:
+        return f"duplicate id '{cid}'"
+
+    name = entry.get("name")
+
+    if not isinstance(name, str) or not name.strip():
+        return "it has no name"
+
+    kinds = [k for k in _COMMAND_KINDS if k in entry]
+
+    if len(kinds) != 1:
+        return "it needs exactly one of run, open or action"
+
+    kind = kinds[0]
+    value = entry[kind]
+
+    if kind == "action" and value not in ACTIONS:
+        return f"unknown action '{value}'"
+
+    if kind == "open" and not (isinstance(value, str) and value.strip()):
+        return "open must be text"
+
+    if kind == "run":
+        as_text = isinstance(value, str) and value.strip()
+        as_list = (
+            isinstance(value, list)
+            and len(value) > 0
+            and all(isinstance(a, str) for a in value)
+        )
+
+        if not (as_text or as_list):
+            return "run must be text or a non-empty list of text"
+
+    return None
+
+
+def load_commands():
+    """The usable entries of commands.json. Read fresh every time, and
+    never raises: a missing or broken file just means an empty list."""
+    try:
+        with open(COMMANDS_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as e:
+        print("Could not read", COMMANDS_PATH, "-", e)
+        return []
+
+    items = data.get("commands") if isinstance(data, dict) else data
+
+    if not isinstance(items, list):
+        print(COMMANDS_PATH, "must contain a list called \"commands\"")
+        return []
+
+    usable = []
+    seen = set()
+
+    for number, entry in enumerate(items, 1):
+        problem = _command_problem(entry, seen)
+
+        if problem:
+            print(f"commands.json: entry {number} skipped - {problem}")
+            continue
+
+        seen.add(entry["id"])
+        usable.append(entry)
+
+    return usable
+
+
+def commands_reply():
+    """The one-line reply to COMMANDS. Only what the phone needs to draw a
+    button - never the command lines themselves."""
+    public = [
+        {
+            "id": c["id"],
+            "name": c["name"].strip(),
+            "icon": c.get("icon", "") if isinstance(c.get("icon", ""), str) else "",
+            "confirm": bool(c.get("confirm", False)),
+        }
+        for c in load_commands()
+    ]
+
+    # json.dumps escapes newlines and non-ASCII, so this is always one line.
+    return "COMMANDS " + json.dumps(public, separators=(",", ":"))
+
+
+def _launch(entry):
+    if "action" in entry:
+        # In a thread so the reply isn't held up (sleep only returns once
+        # the PC has woken up again).
+        threading.Thread(
+            target=ACTIONS[entry["action"]], daemon=True, name="action"
+        ).start()
+
+    elif "open" in entry:
+        os.startfile(os.path.expandvars(entry["open"]))
+
+    else:
+        run = entry["run"]
+        flags = (
+            subprocess.CREATE_NEW_CONSOLE
+            if entry.get("console")
+            else getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        )
+
+        if isinstance(run, str):
+            subprocess.Popen(os.path.expandvars(run), shell=True, creationflags=flags)
+        else:
+            subprocess.Popen([os.path.expandvars(a) for a in run], creationflags=flags)
+
+
+def run_command(argument):
+    """Handle "RUN <id>" or "RUN <id> CONFIRM". Returns the one-line reply."""
+    parts = argument.split()
+
+    if not parts:
+        return "RUN_ERR - no command id given"
+
+    cid = parts[0]
+    confirmed = len(parts) > 1 and parts[1] == "CONFIRM"
+    entry = next((c for c in load_commands() if c["id"] == cid), None)
+
+    if entry is None:
+        return f"RUN_ERR {cid} unknown command"
+
+    # The phone asks "are you sure?" for these, but the server insists too,
+    # so a buggy or hostile client can't fire one by accident.
+    if entry.get("confirm") and not confirmed:
+        return f"RUN_ERR {cid} needs confirmation"
+
+    try:
+        _launch(entry)
+    except Exception as e:
+        print("Command", cid, "failed:", e)
+        return f"RUN_ERR {cid} " + str(e).replace("\n", " ")[:80]
+
+    print("Ran command:", cid)
+    return f"RUN_OK {cid}"
+
+
+# ======================================================================
 # Connection handling
 # ======================================================================
 
@@ -596,6 +837,16 @@ def handle_client(connection, address):
 
                 if message.strip() == "PING":
                     connection.sendall(b"PONG\n")
+                    continue
+
+                word, _, argument = message.strip().partition(" ")
+
+                if word == "COMMANDS":
+                    connection.sendall((commands_reply() + "\n").encode())
+                    continue
+
+                if word == "RUN":
+                    connection.sendall((run_command(argument) + "\n").encode())
                     continue
 
                 if message.strip():
@@ -725,6 +976,13 @@ def run_tray():
             pystray.MenuItem("Open log", lambda icon, item: os.startfile(LOG_PATH))
         )
 
+    items.append(
+        pystray.MenuItem(
+            "Edit commands",
+            lambda icon, item: subprocess.Popen(["notepad.exe", COMMANDS_PATH]),
+        )
+    )
+
     items.append(pystray.MenuItem("Quit", lambda icon, item: icon.stop()))
 
     _tray_icon = pystray.Icon(
@@ -766,6 +1024,12 @@ def main():
     if already_running():
         print("Remote Mouse server is already running - exiting.")
         return
+
+    try:
+        ensure_default_commands()
+        print("Commands file:", COMMANDS_PATH)
+    except OSError as e:
+        print("Could not create the commands file:", e)
 
     atexit.register(shutdown)
 

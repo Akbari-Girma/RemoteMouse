@@ -99,6 +99,10 @@ Commands are UTF-8 text, one per line, terminated by `\n`. Only the first space 
 | `SCROLL <n>` | phone to PC | Mouse wheel; sign gives direction |
 | `TYPE <text>` | phone to PC | Type the text (may contain spaces) |
 | `KEYCHAR <code>` | phone to PC | Press the key that types this character (a Unicode code point number) as a real key press, so it combines with held modifiers |
+| `COMMANDS` | phone to PC | Ask for the list of shortcuts |
+| `COMMANDS <json>` | PC to phone | The list, as one line of JSON: `id`, `name`, `icon`, `confirm` for each. Never the command lines |
+| `RUN <id>` or `RUN <id> CONFIRM` | phone to PC | Run the listed command with that id. Commands marked `confirm` need the `CONFIRM` word |
+| `RUN_OK <id>` / `RUN_ERR <id> <reason>` | PC to phone | The command was started, or why it was not |
 | `BACKSPACE <n>` | phone to PC | Press Backspace n times |
 | `ENTER` | phone to PC | Press Enter |
 | `KEY <name>` | phone to PC | Press and release a special key: `ESC TAB WIN UP DOWN LEFT RIGHT F1`...`F12` |
@@ -176,6 +180,10 @@ The keyboard button opens a panel docked at the bottom with a toolbar to switch 
 
 **Layout.** The panel must stay above the on-screen keyboard. That needs three things together: edge-to-edge window insets in `onCreate`, `android:windowSoftInputMode="adjustResize"` in the manifest, and a bottom clearance of `max(98 dp, IME height)`. The 98 dp keeps it above the LEFT/RIGHT button row when the system keyboard is hidden (Fn and Mod panels). Using the maximum, instead of adding the two, avoids a dead gap above the keyboard.
 
+### Command panel
+
+The **Cmd** panel is a fourth panel in the same docked toolbar. The supervisor's reader no longer just waits for `PONG`: it passes every other line to a small handler, which turns `COMMANDS <json>` into the list of buttons and `RUN_OK` / `RUN_ERR` into a short message that fades after 3 s. The list is requested when the connection is established and again each time the panel opens, so edits to `commands.json` show up without reconnecting. Commands marked `confirm` open a dialog first and are then sent as `RUN <id> CONFIRM`.
+
 ## Server internals
 
 ### Threads
@@ -206,6 +214,32 @@ The keyboard button opens a panel docked at the bottom with a toolbar to switch 
 
 Unicode injection does not behave like a physical key press, so it cannot take part in shortcuts. That is why the phone sends `KEYCHAR` instead of `TYPE` while a modifier is armed. `KEYCHAR` follows the PC's current keyboard layout; a character with no key on it is skipped.
 
+### Command layer
+
+A KDE Connect-style list of shortcuts the phone can trigger.
+
+```mermaid
+flowchart LR
+  F["commands.json on the PC"] --> V["load and validate (on every request)"]
+  P["Phone: COMMANDS"] --> V
+  V --> L["COMMANDS json: id, name, icon, confirm"]
+  L --> P
+  P2["Phone: RUN id"] --> V
+  V --> X["find the entry by id"]
+  X --> R["run, open or built-in action"]
+```
+
+The key decision is **where the list lives**. It is on the PC, and the phone can only name an entry by `id`. The phone never sends a command line and never even receives one. So the pairing secret protects a list the PC's owner wrote, not arbitrary code execution.
+
+- **Format.** Each entry has an `id`, a `name`, and exactly one of `run`, `open` or `action` (see the README for the fields). Entries with a mistake are skipped with a log line, and a missing or broken file simply means an empty list. Nothing in the file can crash the server.
+- **Always fresh.** The file is read on every request, so edits apply immediately. Because the phone refers to entries by a stable `id`, not by position, editing the file while the phone is connected can never make it run a different command than the one it showed.
+- **No shell by default.** `run` as a list starts the program directly, so there is no quoting to get wrong and no shell to inject into. A string is allowed and goes through the shell for people who want that.
+- **Built-in actions** (`lock`, `sleep`, `hibernate`) call Windows directly. Sleep is not done through `rundll32`, because that route hibernates instead when hibernation is enabled. Actions run in a thread so the reply is not held up (sleep only returns once the PC wakes).
+- **Confirmation is enforced by the server.** An entry marked `confirm` is refused unless the request carries `CONFIRM`. The phone shows a dialog and then sends it, but a buggy or hostile client cannot skip the step.
+- **Fire and forget.** `RUN_OK` means the command was started. The server does not wait for it or capture its output.
+- **Audit trail.** Every command that runs is written to the log.
+- **Window handling.** Console programs are started without a window unless `console` is set, so a hidden background server doesn't flash windows.
+
 ### Running in the background
 
 - Started by a Windows **Task Scheduler logon task**, not a Windows Service. A service runs in a session with no access to the user's desktop and could not move the mouse or type. The task runs `pythonw.exe` (no console window) in the user's own session.
@@ -227,6 +261,8 @@ What it does not do:
 - It does **not encrypt** the traffic. Someone already capturing packets on the network can read keystrokes. Encryption would need TLS.
 - The secret is a constant in the source on both sides. It is not entered at runtime and not stored securely.
 - Anyone who has the secret can control the PC. There is no per-device approval.
+- Anyone who has the secret can trigger every command in `commands.json`, including shut down and restart. The list is the real boundary, so keep it to what you are happy for a paired phone to do.
+- Commands run with your normal Windows permissions, not as administrator.
 
 ## Timing reference
 
@@ -251,6 +287,8 @@ What it does not do:
 | HMAC challenge-response, not a plain PIN | Nothing secret on the wire; replay-proof | More code than a PIN; still no encryption |
 | Task Scheduler logon task, not a service | Input injection needs the user's interactive session | Starts at login, not at boot |
 | Newest connection wins | A stale connection cannot block a returning phone | A second phone would kick the first one off |
+| Commands defined on the PC and triggered by id | A leaked secret cannot become arbitrary code execution | Adding a command means editing a file on the PC, not on the phone |
+| Server enforces `confirm`, not only the phone | A buggy or hostile client cannot fire shut down by accident | One more word in the protocol |
 | Unicode `SendInput` for text, real key presses (`KEYCHAR`) while a modifier is armed | Normal typing supports any character and autocorrect; shortcuts need genuine key presses | Two code paths, and shortcuts follow the PC's keyboard layout |
 | Sticky "arm then auto-release" modifiers | Fits a touchscreen; nothing stays stuck | Needs a second tap for combos |
 | Docked panel, no modal or shadow | A shadowed modal read as "floating" and felt disconnected | Panel shares the screen with the touchpad |
@@ -276,6 +314,8 @@ What it does not do:
 
 Known issues:
 
+- **Commands are fire and forget.** `RUN_OK` means the program was started, not that it did what you wanted. There is no output or exit status.
+- **Commands are edited on the PC.** There is no editor on the phone, on purpose (see Design decisions).
 - **Secret in source.** Both sides hardcode the secret. A first-run pairing screen that stores it would be better.
 - **Partial UTF-8 at packet boundaries.** The server decodes each packet separately, so a multi-byte character split across two packets could be damaged. An incremental decoder would fix it.
 - **Duplicate files in the tree.** Any stray copy of `MainActivity.kt` inside the source folder breaks the build (duplicate declarations).
